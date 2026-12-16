@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { main } from "../plugins/knowledge-base/scripts/kb-update";
 
 setDefaultTimeout(120_000);
 
@@ -209,36 +210,54 @@ beforeEach(async () => {
   await cypher("MATCH (n) DETACH DELETE n;");
 });
 
-const chmodCommand = (): string => {
-  const skill = readFileSync(join(import.meta.dir, "../plugins/knowledge-base/skills/update-operator/SKILL.md"), "utf8");
-  const reload = skill.slice(skill.indexOf("\n### 6. Reload the index"), skill.indexOf("\n### 7. Report"));
-  const chmod = [...reload.matchAll(/```\n([\s\S]*?)```/g)].map((m) => m[1].trim()).find((c) => c.startsWith("chmod "));
-  if (!chmod) throw new Error("no chmod in update-operator step 6");
-  return chmod.replaceAll("<import>", IMPORT);
-};
-
 const exportUnder = (umask: string, id = RUN_ID) => {
   rmSync(join(IMPORT, runFile(id)), { force: true });
   return Bun.spawnSync(["bash", "-c", `umask ${umask}; cat > "${join(IMPORT, runFile(id))}"`], { stdin: new TextEncoder().encode(JSON.stringify(sample())) });
 };
 
-describe("chmod and load of update-operator step 6", () => {
-  test("an export written under umask 077 is readable by the container's neo4j user after the chmod, and loads by its file name", async () => {
-    exportUnder("077");
-    expect(statSync(join(IMPORT, runFile())).mode & 0o004).toBe(0);
-    const r = Bun.spawnSync(["bash", "-c", `umask 077; ${chmodCommand()}`]);
-    expect(r.exitCode, r.stderr.toString()).toBe(0);
-    expect(statSync(join(IMPORT, runFile())).mode & 0o004).toBe(0o004);
-    expect(rows(await loadFile())).toEqual([{ kb: "t", sha: "abc123", docs: 5 }]);
+describe("the export file and its load", () => {
+  test("the update script under umask 077 exports, loads and reports, then finds the index current", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "kbtest-update-")));
+    const [origin, clone] = [join(root, "origin"), join(root, "t", "repo")];
+    const git = (cwd: string, ...args: string[]): string => {
+      const r = Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args]);
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+      return r.stdout.toString().trim();
+    };
+    mkdirSync(origin);
+    const manifest = JSON.parse(readFileSync(join(import.meta.dir, "fixtures/kb-fetch/repo/kb-manifest.json"), "utf8"));
+    const cmd = `"${process.execPath}" export.ts --ref {ref} --out "{out}"`;
+    writeFileSync(join(origin, "kb-manifest.json"), JSON.stringify({ ...manifest, kb: "t", kb_root: ".", default_branch: "main", export: { ...manifest.export, cmd } }));
+    writeFileSync(join(origin, "export.json"), JSON.stringify(sample()));
+    writeFileSync(join(origin, "export.ts"), 'const [, ref, , out] = process.argv.slice(2);\nawait Bun.write(out, JSON.stringify({ ...(await Bun.file("export.json").json()), sha: ref }));\n');
+    git(root, "init", "-q", "-b", "main", origin);
+    git(origin, "add", "-A");
+    git(origin, "commit", "-qm", "first");
+    mkdirSync(join(root, "t"));
+    git(root, "clone", "-q", origin, clone);
+    symlinkSync(IMPORT, join(root, "t", "import"));
+    const env = { ...process.env, KB_PATH: clone, NEO4J_SHELL: SHELL.join(" "), NEO4J_DATABASE: "neo4j", NEO4J_USERNAME: "neo4j", NEO4J_PASSWORD: PASS };
+    const exports = () => readdirSync(IMPORT).filter((f) => f.startsWith("kb-export."));
+    const before = exports();
+    const sha = git(clone, "rev-parse", "HEAD");
+    const umask = process.umask(0o077);
+    try {
+      expect((await main(env)).stdout).toBe(`kb: t\ncommit: ${sha}\nindex: loaded\ndocs: 5\n`);
+      expect((await main(env)).stdout).toBe(`kb: t\ncommit: ${sha}\nindex: current\ndocs: 5\n`);
+    } finally {
+      process.umask(umask);
+      rmSync(root, { recursive: true, force: true });
+    }
+    expect(exports()).toEqual(before);
   });
 
-  test("chmod denied, umask 022: the export is readable anyway and loads", async () => {
+  test("an export written under umask 022 loads without a chmod", async () => {
     exportUnder("022");
     expect(rows(await loadFile())).toEqual([{ kb: "t", sha: "abc123", docs: 5 }]);
   });
 
   // Docker Desktop on macOS shares host files without enforcing their mode, so a 0600 export loads there.
-  test.skipIf(process.platform === "darwin")("chmod denied, umask 077: the load fails with the error step 6.5 maps to the chmod", async () => {
+  test.skipIf(process.platform === "darwin")("an export written under umask 077 does not load without a chmod", async () => {
     exportUnder("077");
     const r = await loadFile();
     expect(r.code).not.toBe(0);
