@@ -61,16 +61,17 @@ export function loadConfig(env: Record<string, string | undefined>): Cfg {
   return { kbPath, kb: m.kb, shell, docker, db, queryDir, env };
 }
 
-export function runQuery(name: string, params: Record<string, string | number | null>, cfg: Cfg): object[] {
+export function runQuery(name: string, params: Record<string, string | number | null>, cfg: Cfg, limitMs?: number): object[] {
   const file = cfg.docker ? `/import/queries/${name}.cypher` : join(cfg.queryDir, `${name}.cypher`);
   const argv = [...cfg.shell, "-d", cfg.db, "--format", "plain", "-f", file];
   for (const [k, v] of Object.entries(params)) argv.push("-P", `${k} => ${escapeLiteral(v)}`);
   let r;
   try {
-    r = Bun.spawnSync(argv, { env: (cfg.env ?? process.env) as Record<string, string>, stdout: "pipe", stderr: "pipe" });
+    r = Bun.spawnSync(argv, { env: (cfg.env ?? process.env) as Record<string, string>, stdout: "pipe", stderr: "pipe", timeout: limitMs, killSignal: "SIGKILL" });
   } catch (e) {
     throw new FetchError("index", `query ${name} cannot start: ${(e as Error).message.split("\n")[0]}`);
   }
+  if (r.exitedDueToTimeout) throw new FetchError("index", `query ${name} did not finish within ${Math.round(limitMs! / 1000)} seconds`);
   const first = (s: Uint8Array) => new TextDecoder().decode(s).split("\n").find((l) => l.trim()) ?? "";
   if (r.exitCode !== 0) throw new FetchError("index", `query ${name} failed: ${first(r.stderr) || `exit ${r.exitCode}`}`);
   return parseRows(name, new TextDecoder().decode(r.stdout));

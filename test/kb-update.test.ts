@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { main } from "../plugins/knowledge-base/scripts/kb-update";
+import { exportArgv, main } from "../plugins/knowledge-base/scripts/kb-update";
 
 setDefaultTimeout(30_000);
 
@@ -154,4 +154,124 @@ describe("fast-forward", () => {
     expect(r.stdout).toBe("");
     expect(r.stderr.trim().split("\n")).toHaveLength(1);
   });
+});
+
+describe("exportArgv", () => {
+  test("splits without a shell; double quotes group", () => {
+    expect(exportArgv("bun scripts/x.ts --ref {ref} --out {out}", "abc", "/a b/o.json")).toEqual(["bun", "scripts/x.ts", "--ref", "abc", "--out", "/a b/o.json"]);
+    expect(exportArgv('"/opt/my tools/py" -I x.py --ref={ref} "{out}"', "abc", "/a b/o")).toEqual(["/opt/my tools/py", "-I", "x.py", "--ref=abc", "/a b/o"]);
+  });
+  test("refuses what needs a shell", () => {
+    for (const c of ["|", "&", ";", "<", ">", "$", "`", "\n"]) expect(() => exportArgv(`bun x.ts {ref} {out} ${c} y`, "a", "b")).toThrow("export.cmd needs a shell");
+    expect(() => exportArgv('bun "x.ts {ref} {out}', "a", "b")).toThrow("export.cmd has an unclosed double quote");
+  });
+});
+
+describe("index", () => {
+  const CYPHER = join(import.meta.dir, "../plugins/knowledge-base/cypher");
+  const EXPORT = `const a = process.argv, out = a[a.indexOf("--out") + 1], ref = a[a.indexOf("--ref") + 1], mode = process.env.EXPORT_MODE;
+if (mode === "hang") Bun.spawnSync(["sleep", "61.75"]);
+if (mode === "fail") { await Bun.write(out, "{"); console.error("boom"); process.exit(3); }
+if (mode !== "nofile") await Bun.write(out, JSON.stringify({ kb: "fx", sha: mode === "othersha" ? "f".repeat(40) : ref, docs: [{}, {}] }));
+`;
+  let imp: string, sha: string;
+  const state = () => join(root, "state.json");
+  const setManifest = (over: object) => {
+    const p = join(seed, "kb-manifest.json");
+    writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, "utf8")), ...over }));
+    sha = advance();
+  };
+  const index = (over: Record<string, string | undefined> = {}) =>
+    env({
+      NEO4J_SHELL: `${process.execPath} ${join(import.meta.dir, "fixtures/kb-update/fake-shell.ts")}`,
+      NEO4J_DATABASE: "neo4j",
+      FAKE_STATE: state(),
+      FAKE_LOG: join(root, "log"),
+      FAKE_IMPORT: imp,
+      ...over,
+    });
+  const setIndex = (at: string) => writeFileSync(state(), JSON.stringify({ kb: "fx", sha: at, docs: 2 }));
+  const log = () => readFileSync(join(root, "log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const names = () => log().map((q) => q.name);
+  const report = (line: string, docs: string | number = "-") => ({ code: 0, stderr: "", stdout: `kb: fx\ncommit: ${sha}\nindex: ${line}\ndocs: ${docs}\n` });
+  const kept = (reason: string) => report(`unavailable — ${reason}; the previous index is kept`);
+
+  beforeEach(() => {
+    imp = join(root, "fx", "import");
+    writeFileSync(join(seed, "export.ts"), EXPORT);
+    setIndex(head());
+    setManifest({ export: { cmd: `"${process.execPath}" export.ts --ref {ref} --out {out}`, placeholders: ["{ref}", "{out}"] } });
+  });
+  afterEach(() => {
+    expect(readdirSync(imp)).toEqual(["queries"]);
+    if (existsSync(join(root, "log"))) expect(readdirSync(join(imp, "queries")).sort()).toEqual(readdirSync(CYPHER).sort());
+  });
+
+  test("behind: loads the clone's commit", async () => {
+    expect(await main(index())).toEqual(report("loaded", 2));
+    expect(names()).toEqual(["status", "fulltext", "load"]);
+    expect(log()[2].params.file).toMatch(/^kb-export\.[A-Za-z0-9]{12}\.json$/);
+  });
+  test("current: runs only status", async () => {
+    setIndex(sha);
+    expect(await main(index())).toEqual(report("current", 2));
+    expect(names()).toEqual(["status"]);
+  });
+  test("empty store: loads", async () => {
+    rmSync(state());
+    expect(await main(index())).toEqual(report("loaded", 2));
+  });
+  test("missing and different query files are replaced", async () => {
+    writeFileSync(join(imp, "queries", "load.cypher"), "old");
+    await main(index());
+    for (const f of readdirSync(CYPHER)) {
+      expect(readFileSync(join(imp, "queries", f), "utf8")).toBe(readFileSync(join(CYPHER, f), "utf8"));
+      expect(statSync(join(imp, "queries", f)).mode & 0o777).toBe(0o644);
+    }
+  });
+  test("umask 077: the export and the query files stay readable for Neo4j", async () => {
+    const old = process.umask(0o077);
+    try {
+      expect(await main(index())).toEqual(report("loaded", 2));
+      expect(statSync(join(imp, "queries", "load.cypher")).mode & 0o777).toBe(0o644);
+    } finally {
+      process.umask(old);
+    }
+  });
+  test("the analyzer comes from the manifest", async () => {
+    await main(index());
+    expect(log()[1].params).toEqual({ analyzer: "standard-no-stop-words" });
+    setManifest({ fulltext_analyzer: "german" });
+    await main(index());
+    expect(log()[4].params).toEqual({ analyzer: "german" });
+  });
+  test("the export fails", async () => expect(await main(index({ EXPORT_MODE: "fail" }))).toEqual(kept("the export failed: boom")));
+  test("the export writes no file", async () => expect(await main(index({ EXPORT_MODE: "nofile" }))).toEqual(kept("the export wrote no file")));
+  test("the export stamps another commit", async () =>
+    expect(await main(index({ EXPORT_MODE: "othersha" }))).toEqual(report(`unavailable — the export stamped ${"f".repeat(40)}, not ${sha}`)));
+  test("the export cannot start, or needs a shell", async () => {
+    setManifest({ export: { cmd: "no-such-runtime {ref} {out}" } });
+    expect((await main(index())).stdout).toContain("index: unavailable — the export failed: no-such-runtime cannot start");
+    setManifest({ export: { cmd: "bun export.ts {ref} {out} && true" } });
+    expect((await main(index())).stdout).toContain("index: unavailable — the export failed: export.cmd needs a shell");
+  });
+  test("an export that hangs is ended with its children", async () => {
+    const started = Date.now();
+    expect(await main(index({ EXPORT_MODE: "hang" }), { exportMs: 500 })).toEqual(kept("the export did not finish within 8 minutes"));
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(Bun.spawnSync(["pgrep", "-f", "sleep 61.75"]).stdout.toString()).toBe("");
+  });
+  test("a refused load keeps the index", async () =>
+    expect(await main(index({ FAKE_FAIL_load: "refusing load: the export has no docs" }))).toEqual(kept("the load was refused: refusing load: the export has no docs")));
+  test("a refused load is current when another run loaded the commit", async () => {
+    expect(await main(index({ FAKE_LOAD_RACE: "1" }))).toEqual(report("current", 2));
+    expect(names()).toEqual(["status", "fulltext", "load", "status"]);
+  });
+  test("Neo4j not reachable names start-operator, a missing container setup-operator", async () => {
+    for (const reason of ["Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?", "Error response from daemon: container abc is not running", "Connection refused"])
+      expect((await main(index({ FAKE_FAIL_status: reason }))).stdout).toContain(`${reason}; Neo4j is not reachable; run knowledge-base:start-operator\ndocs: -`);
+    expect((await main(index({ FAKE_FAIL_status: "Error response from daemon: No such container: neo4j-fx" }))).stdout).toContain("neo4j-fx; run knowledge-base:setup-operator\ndocs: -");
+  });
+  test("a query that hangs ends at its limit", async () =>
+    expect((await main(index({ FAKE_SLEEP_status: "20000" }), { queryMs: 2000 })).stdout).toContain("index: unavailable — query status did not finish within 2 seconds"));
 });
