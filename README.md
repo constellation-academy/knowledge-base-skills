@@ -18,7 +18,7 @@ Claude Code marketplace with one plugin, `knowledge-base`: agent skills that rea
 | `setup-operator` | one-time setup per project: read-only clone, Neo4j and MCP server in Docker, project settings |
 | `start-operator` | after a reboot: starts Docker Desktop and the KB's existing Neo4j container, then reports whether the session's MCP server is usable or needs a reconnect; setup-operator uses the same start steps. Needed when Docker Desktop did not start at sign-in, or the container stayed stopped after Docker came back; a KB answer or explore that finds Neo4j not reachable names it, and the session then runs it and asks again |
 
-Without Docker or Neo4j, reads work from the read-only clone; exploring and answering need the KB index.
+[Bun](https://bun.sh) is required on every machine that uses a KB: every read and write first runs the plugin's update script with it, and stops when Bun is missing. Without Docker or Neo4j, reads still work from the read-only clone; exploring and answering need the KB index.
 
 **Machine reads: `kb-fetch`.** A deterministic, index-only read for machine callers such as CRAFT, with no skill and no judgment. Run `bun <plugin dir>/scripts/kb-fetch.ts <item> [<item> ...]`, where each item is a resource name or a document path. It prints JSON on stdout and exits 0; on failure it prints one JSON error on stderr and exits 2 (config), 3 (index) or 4 (unresolved), or 1 (internal, an unexpected reader error). The caller runs `update-operator` first. See the contract section [Machine reads](plugins/knowledge-base/contracts/knowledge-base.v1.md#machine-reads).
 
@@ -31,7 +31,17 @@ In Claude Code:
 /plugin install knowledge-base@knowledge-base-skills
 ```
 
-Install it next to your team's plugin. Then run `knowledge-base:setup-operator` once in the project that uses the KB.
+Install [Bun](https://bun.sh) first, and the plugin next to your team's plugin. Then run `knowledge-base:setup-operator` once in the project that uses the KB.
+
+## Upgrade to 2.0.0
+
+2.0.0 is a breaking release: one Bun script now updates the KB, and the manual steps it replaces are gone. The KB contract stays at major 1, so a KB repository needs no change unless its manifest's `export.cmd` uses shell syntax, which is now refused.
+
+1. Install [Bun](https://bun.sh) if `bun --version` fails.
+2. Update the plugin.
+3. Run `knowledge-base:setup-operator` once per project. `content-provider`, `article-writer` and `update-operator` need its new `Skill(knowledge-base:…)` rules: until the setup ran, these skills prompt in an interactive session and do not load in a headless session or a subagent in the default permission mode.
+
+The setup also removes the rules earlier versions left in `.claude/settings.local.json` and no skill uses any more, among them `Bash(mv "<import>/kb-export.json.tmp" "<import>/kb-export.json")`, and their `PowerShell(…)` forms on Windows.
 
 ## Setup
 
@@ -48,7 +58,7 @@ It needs git, the Claude Code CLI, [Bun](https://bun.sh) and Docker: Docker Desk
 
 Not pre-allowed, so they prompt unless your own permission mode, rules or hooks allow them: `pr.pre_commit`, the writer's git commands (`remote get-url`, `ls-remote`, `check-ref-format`, `rev-parse --verify`, `worktree add` and `remove`, `status`, `add`, `diff --cached`, `commit`, `push`, `branch -D`), the pull request call (`gh --version`, `gh api …`, `az --version`, `az repos pr create …`), a companion change that is not Markdown, and start-operator's Docker commands (`docker version`, `docker ps`, `docker inspect`, `docker start`, `docker unpause`, `docker exec`, `docker logs`, starting Docker Desktop, `claude mcp get`). Each of them could be widened into a prompt-free file read, file write or program run. The KB folder `~/.kb/<kb id>/` is readable but not an additional working directory, so no permission mode edits it beyond the setup's narrow rules: Markdown documents in the writer's worktrees, and the writer's message files.
 
-After upgrading to knowledge-base 1.3.0, run the setup once per project. The KB is now updated by one script that needs Bun, and `content-provider`, `article-writer` and `update-operator` need the setup's new `Skill(knowledge-base:…)` rules: until the setup ran, these skills prompt in an interactive session and do not load in a headless session or a subagent in the default permission mode. The setup also removes the rules earlier versions left in `.claude/settings.local.json` and no skill uses any more, among them `Bash(mv "<import>/kb-export.json.tmp" "<import>/kb-export.json")`: the setup removes them in their `PowerShell(…)` forms on Windows too. Two updates at once may both export and load; the load is one transaction, so the index stays consistent. An update that is killed outright (`SIGKILL`, on Windows any kill) can leave its export running and its export file behind: on macOS and Linux the next setup-operator run sweeps export files older than 30 minutes, and each of its removal commands prompts; on Windows remove `kb-export.*.json` and `kb-export.json` in the import folder by hand.
+Two updates at once may both export and load; the load is one transaction, so the index stays consistent. An update that is killed outright (`SIGKILL`, on Windows any kill) can leave its export running and its export file behind: on macOS and Linux the next setup-operator run sweeps export files older than 30 minutes, and each of its removal commands prompts; on Windows remove `kb-export.*.json` and `kb-export.json` in the import folder by hand.
 
 Accepted risk: one allow rule is wider than a literal command, since a `*` in a rule matches any text, inserted arguments included. The query rule `<NEO4J_SHELL> -d <database> --format plain -f /import/queries/*` lets a session that can write a `.cypher` file into `~/.kb/<kb id>/import/queries/` run any Cypher against the KB's own local store without a prompt; that store holds only the rebuildable index. Nothing leaves the machine that way: the store has no network route outside Docker, so `LOAD CSV` and APOC loads from a URL fail, APOC procedures outside the allowlist are not loaded, file loads stay in the import folder, and an inserted `-a <host>` reaches only containers on `kb-<kb id>`.
 

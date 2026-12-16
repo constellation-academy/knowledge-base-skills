@@ -159,9 +159,11 @@ describe("one script updates the KB", () => {
     expect(loadCypher).not.toContain("kb-export.json");
   });
 
-  test("version 1.3.0, and README asks for one setup run after the upgrade", () => {
-    expect(JSON.parse(read(".claude-plugin/plugin.json")).version).toBe("1.3.0");
-    expect(readme).toContain("After upgrading to knowledge-base 1.3.0, run the setup once per project");
+  test("version 2.0.0, and README names Bun as required and asks for one setup run after the upgrade", () => {
+    expect(JSON.parse(read(".claude-plugin/plugin.json")).version).toBe("2.0.0");
+    expect(readme).toContain("[Bun](https://bun.sh) is required on every machine that uses a KB");
+    expect(readme).toContain("## Upgrade to 2.0.0");
+    expect(readme).toContain("Run `knowledge-base:setup-operator` once per project");
   });
 
   test("setup removes the 1.2.4 rules no 1.2.5 command uses, in their Bash and PowerShell forms", () => {
