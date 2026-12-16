@@ -54,7 +54,7 @@ next: <each line below that applies, or "nothing">
 - the restart-policy line of step 3.3;
 - a request of the developer hit the unavailable index and the session does not ask it again right after this report (section "Run the route" in `../access-orchestrator/SKILL.md`): `ask again: <that request>`.
 
-The index is not checked here: the next KB read runs `knowledge-base:update-operator`, which reloads it when it is behind the clone.
+The index is not checked here: the next KB read updates the KB and reloads the index when it is behind the clone.
 
 ## Common mistakes
 
