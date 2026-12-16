@@ -1,6 +1,9 @@
 ---
 name: article-writer
 description: Use when a document in the project's knowledge base (KB) must be created or changed and land as a pull request on the KB's repository, for any article type the KB's manifest lists. Writer: changes the KB repository through a branch and pull request, never its default branch. Reached through knowledge-base:access-orchestrator or a KB's team writer, or called directly by any caller that supplies its inputs.
+allowed-tools:
+  - Bash(bun "${CLAUDE_PLUGIN_ROOT}/scripts/kb-update.ts")
+  - PowerShell(bun "${CLAUDE_PLUGIN_ROOT}/scripts/kb-update.ts")
 ---
 
 # Write a KB article
@@ -47,7 +50,16 @@ The contract's section "Routes" lists the same inputs for team writers.
 ### 1. Prepare
 
 1. Follow "Locate the KB" in `runtime.md`; if it stops, return its message.
-2. Invoke `knowledge-base:update-operator` (Skill tool), so `origin/<default>` is current. Its `index` line does not matter here.
+2. Run this command unchanged, with a timeout of 600000 ms, so `origin/<default>` is current. The report's `index` line does not matter here.
+
+   ```
+   bun "${CLAUDE_PLUGIN_ROOT}/scripts/kb-update.ts"
+   ```
+
+   - It prints the four-line report (contract, section "Freshness"): continue with it.
+   - It prints one other line: return that line and stop.
+   - `bun` is not found: return `Bun is not installed. Run knowledge-base:setup-operator.` and stop.
+   - It is denied or exits non-zero: follow "Denied or failed commands" in `runtime.md`.
 3. Look up `type` in `article_types`: `folder`, `template`, `required_frontmatter`, `file_name` (absent: `{slug}.md`). A `folder` input replaces the type's `folder` in every later step. An unknown type: return `not an article type of KB <kb>: <type>; types: <keys>` and stop.
 4. Render the placeholders per the contract: `{slug}` from the `slug` input or else from `title`, `{summary}` as one short line describing the change, `{ticket}` from the input.
    - Branch: `pr.branch_pattern`. It must match `^[A-Za-z0-9._/-]+$` and pass `git -C "<clone>" check-ref-format --branch "<branch>"`; otherwise ask for a ticket id or title that gives a valid branch name.
@@ -146,7 +158,7 @@ First line: the pull request link, or `create the pull request: <link>` for the 
 | Mistake | Instead |
 |---|---|
 | Editing, checking out or committing in `<clone>` | Everything happens in `<worktree>` |
-| Branching from local `HEAD` or `<default>` | Branch from `origin/<default>` after update-operator fetched it |
+| Branching from local `HEAD` or `<default>` | Branch from `origin/<default>` after step 1.2 fetched it |
 | Putting the commit subject, title or description on the command line | Write them to files and pass the files |
 | Inventing a ticket id or a decision value | Ask, or return `needs:` |
 | Asking for a description or tags the content already answers | Derive them, reuse the KB's existing tags, and list them as `derived` in the report |

@@ -19,7 +19,7 @@ This contract binds every knowledge base (KB) that uses the `knowledge-base` plu
 | Neo4j data | `~/.kb/<kb id>/data` |
 | Import folder | `~/.kb/<kb id>/import`, mounted at `/import` in the container |
 | Query files | `~/.kb/<kb id>/import/queries/<name>.cypher` |
-| Export files | `~/.kb/<kb id>/import/kb-export.<run id>.json`, one per reload run; `<run id>` is 12 random letters or digits a command draws once per run. The run's removal of its file after the load is attempted, not guaranteed; on macOS and Linux setup-operator's sweep clears leftovers older than 30 minutes, on Windows the developer removes them by hand |
+| Export files | `~/.kb/<kb id>/import/kb-export.<run id>.json`, one per reload run; `<run id>` is 12 random letters or digits, drawn once per run. The run removes its file before it ends, also when it is stopped with a signal; only a run killed without one (`SIGKILL`, a crash, on Windows any kill) leaves it, and its export may then run on to its own end: on macOS and Linux setup-operator's sweep clears leftovers older than 30 minutes, on Windows the developer removes them by hand |
 | Neo4j settings | `~/.kb/<kb id>/neo4j.env`: APOC, file import, the import folder and the procedure allowlist, passed with `--env-file`; no credentials |
 | Writer worktrees | `~/.kb/<kb id>/worktrees/<name>`, with the writer's message files next to them as `<name>.<file>` |
 | Setup staging | `~/.kb/.incoming` (a clone before its KB id is known) and `~/.kb/setup-fragment.json` (settings to merge); both are removed by the setup |
@@ -59,8 +59,8 @@ Every KB ships `kb-manifest.json` at its KB root. It is read from the read-only 
 - `export` (required): the team's export command.
   - `cmd`: the command line; it contains both placeholders.
   - `placeholders`: exactly `["{ref}", "{out}"]`.
-  - `{ref}` becomes the full commit SHA of `origin/<default_branch>` in the clone; `{out}` becomes the absolute path of the run's own export file in the import folder; the run loads it only after the command exits 0, so a load never reads a partial export. Each value is substituted in double quotes.
-  - The command runs in the clone's repository root, in the team's own runtime.
+  - `{ref}` becomes the full commit SHA of `origin/<default_branch>` in the clone; `{out}` becomes the absolute path of the run's own export file in the import folder; the run loads it only after the command exits 0, so a load never reads a partial export.
+  - The command runs in the clone's repository root, in the team's own runtime. It is started directly, without a shell: spaces separate its arguments, double quotes group one, and each placeholder value stays one argument. A command with `|`, `&`, `;`, `<`, `>`, `$`, a backtick or a line break is refused. It runs without a prompt and is ended after 8 minutes.
 - `fulltext_analyzer` (optional): the Neo4j full-text analyzer for `kb_fulltext`, e.g. `german`. Absent means `standard-no-stop-words`.
 - `resources` (required): resource name → exactly one of
   - `{"file": "<path>"}`: one file;
@@ -130,7 +130,7 @@ The export command writes one JSON object to `{out}`:
 
 ## Queries
 
-- Fixed queries live as `.cypher` files in the plugin. `update-operator` copies them to the query folder, so no command but its folder listing (`ls`) names the plugin's versioned install path; setup's `Read` rule on the plugins folder covers that listing.
+- Fixed queries live as `.cypher` files in the plugin. The update script copies them to the query folder. Only two commands name the plugin's versioned install path, both for the plugin's own scripts: the call of `kb-update.ts`, which the calling skill's `allowed-tools` permit, and a machine reader's call of `kb-fetch.ts`.
 - A query runs as `<NEO4J_SHELL> -d <NEO4J_DATABASE> --format plain -f <query file> -P "<name> => <literal>"`, the `-P` argument in double quotes. The query file is `/import/queries/<name>.cypher` with Docker and the host's query-file path with a local Neo4j. No shell redirection: PowerShell has no `<`.
 - Values reach Cypher only as `-P` parameters, never spliced into query text.
 - A `-P` literal is a single-quoted Cypher string: `\`, `"`, `'`, `$`, the backtick and every character outside printable ASCII become `\uXXXX`; a character above U+FFFF becomes its two UTF-16 surrogate escapes. No character in the argument is then special inside double quotes in bash, zsh or PowerShell, and it holds no double quote for Windows PowerShell 5.1 to drop when it passes the argument to a native program. `null` and numbers are bare.
@@ -213,12 +213,13 @@ A machine reader (a script, not a skill) reads KB text through the index without
 
 ## Freshness
 
-- `update-operator` runs before every read request (content-provider reuses its report for every later fetch or explore in the same request, unless the index was unavailable): `git fetch` in the clone, then a fast-forward to `origin/<default_branch>`.
+- One script, `kb-update` (`scripts/kb-update.ts` in the plugin), updates the KB. It needs Bun on every machine that uses a KB, on Windows too. `content-provider` and `article-writer` run it as their first command, `update-operator` runs it for every other caller. No skill updates the clone or the index any other way.
+- It runs before every read request (content-provider reuses its report for every later fetch or explore in the same request, unless the index was unavailable): `git fetch` in the clone, then a fast-forward to `origin/<default_branch>`.
 - It compares `KBIndex.sha` with the clone's commit. On a mismatch or an empty store it creates the full-text index if missing, runs the export into the run's own export file, and loads that file.
-- Each reload run exports to and loads only its own export file, so runs share no file. Right before the export a run checks the index again and reports `index: current` when it already holds the clone's commit. Two runs at once may both export and load. That is safe: the load is one transaction, so concurrent loads either serialise or one is refused by a uniqueness constraint and rolls back, and the graph stays consistent; a run whose load is refused while the index holds the clone's commit reports `index: current`.
+- Each reload run exports to and loads only its own export file, so runs share no file. Two runs at once may both export and load. That is safe: the load is one transaction, so concurrent loads either serialise or one is refused by a uniqueness constraint and rolls back, and the graph stays consistent; a run whose load is refused while the index holds the clone's commit reports `index: current`.
 - Offline, it continues on the clone's current commit and says how old that commit is.
-- The plugin's skills call `update-operator`, and so does a machine reader that follows the section "Machine reads", before it runs `kb-fetch`. `update-operator` may return one of the "Locate the KB" stop messages instead of the report block below; a machine reader treats any reply without the report's `commit:` and `index:` lines as "not updated" and does not run `kb-fetch`.
-- Its report is part of this contract; callers parse it, so its four lines never change within a major. `update-operator` returns exactly:
+- `update-operator` is called by a machine reader that follows the section "Machine reads", before it runs `kb-fetch`, and by setup's index check. The script and `update-operator` may return one of the "Locate the KB" stop messages instead of the report block below; a machine reader treats any reply without the report's `commit:` and `index:` lines as "not updated" and does not run `kb-fetch`.
+- Its report is part of this contract; callers parse it, so its four lines never change within a major. The script prints, and `update-operator` returns, exactly:
 
 ```
 kb: <kb>
@@ -252,7 +253,7 @@ docs: <docs, or "-" when the index is unavailable>
   - `pr_body`: the complete pull request description, replacing `pr.template` and the default.
   - An input that breaks one of these rules stops the write before anything is written, with `invalid <input>: <reason>`.
 - `article-writer` writes every frontmatter it writes or rewrites deterministically, since team lint checks compare raw text: plain inline YAML between `---` lines, one `key: value` line per key in the given order; scalars unquoted unless YAML requires quotes; lists inline as `[a, b]`; objects inline as `{ k: v }`; never block lists or block objects.
-- `knowledge-base:update-operator` (fetch and index) is called by the plugin's skills and by a machine reader (section "Freshness"). `knowledge-base:setup-operator` sets up a KB once per project. `knowledge-base:start-operator` starts Docker and the KB's existing Neo4j container again, after a reboot.
+- `knowledge-base:update-operator` (fetch and index) is called by a machine reader and by setup's index check (section "Freshness"). `knowledge-base:setup-operator` sets up a KB once per project. `knowledge-base:start-operator` starts Docker and the KB's existing Neo4j container again, after a reboot.
 - A request for a KB other than the project's is refused.
 
 ## Without an index
@@ -262,7 +263,7 @@ Reads work from the read-only clone and the manifest alone when Docker, Neo4j or
 - Items resolve as in the "Index unavailable" column of section "Resolution".
 - Relationship queries (`related`, `supersede-chain`) and exploration are unavailable.
 - The reader says once that the index is missing; it never fails its caller for that reason.
-- `answer-engine` reports that it needs the KB index, with update-operator's reason, which names `knowledge-base:start-operator` when Neo4j is not reachable and `knowledge-base:setup-operator` when the index is not set up. An explore through `content-provider` returns the same line. Team skills pass the line on verbatim, never translated. `access-orchestrator` returns it unchanged. On a start-operator reason, the developer's top-level interactive session runs start-operator and, after `stack started`, asks again once; a seat, a subagent or a `claude -p` run does not. On a setup-operator reason, the developer runs setup-operator and asks again in a new session.
+- `answer-engine` reports that it needs the KB index, with the update report's reason, which names `knowledge-base:start-operator` when Neo4j is not reachable and `knowledge-base:setup-operator` when the index is not set up. An explore through `content-provider` returns the same line. Team skills pass the line on verbatim, never translated. `access-orchestrator` returns it unchanged. On a start-operator reason, the developer's top-level interactive session runs start-operator and, after `stack started`, asks again once; a seat, a subagent or a `claude -p` run does not. On a setup-operator reason, the developer runs setup-operator and asks again in a new session.
 
 ## Isolation
 

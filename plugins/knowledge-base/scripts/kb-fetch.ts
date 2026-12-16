@@ -29,6 +29,11 @@ export function splitShell(cmd: string): string[] {
   return cmd.split(/\s+/).filter(Boolean);
 }
 
+export function cloneRoot(kbPath: string, root: string, separator: string = sep): string | null {
+  const suffix = "/" + root;
+  return kbPath.replaceAll(separator, "/").endsWith(suffix) ? kbPath.slice(0, -suffix.length) : null;
+}
+
 export function loadConfig(env: Record<string, string | undefined>): Cfg {
   const need = (k: string): string => {
     const v = env[k];
@@ -47,12 +52,8 @@ export function loadConfig(env: Record<string, string | undefined>): Cfg {
   if (!m || typeof m.kb !== "string" || !m.kb) throw new FetchError("config", "manifest has no kb");
   if (String(m.contract) !== "1") throw new FetchError("config", `unsupported contract major: ${m.contract}`);
   const root = String(m.kb_root ?? ".").replace(/^\.\//, "").replace(/\/+$/, "") || ".";
-  let clone = kbPath;
-  if (root !== ".") {
-    const suffix = "/" + root;
-    if (!kbPath.endsWith(suffix)) throw new FetchError("config", `KB_PATH is not the KB root ${root} of its clone`);
-    clone = kbPath.slice(0, -suffix.length);
-  }
+  const clone = root === "." ? kbPath : cloneRoot(kbPath, root);
+  if (clone === null) throw new FetchError("config", `KB_PATH is not the KB root ${root} of its clone`);
   if (basename(clone) !== "repo" || basename(dirname(clone)) !== m.kb)
     throw new FetchError("config", `KB_PATH is not inside a read-only clone at a folder ${m.kb}/repo`);
   const shell = splitShell(shellText);
@@ -61,16 +62,17 @@ export function loadConfig(env: Record<string, string | undefined>): Cfg {
   return { kbPath, kb: m.kb, shell, docker, db, queryDir, env };
 }
 
-export function runQuery(name: string, params: Record<string, string | number | null>, cfg: Cfg): object[] {
+export function runQuery(name: string, params: Record<string, string | number | null>, cfg: Cfg, limitMs?: number): object[] {
   const file = cfg.docker ? `/import/queries/${name}.cypher` : join(cfg.queryDir, `${name}.cypher`);
   const argv = [...cfg.shell, "-d", cfg.db, "--format", "plain", "-f", file];
   for (const [k, v] of Object.entries(params)) argv.push("-P", `${k} => ${escapeLiteral(v)}`);
   let r;
   try {
-    r = Bun.spawnSync(argv, { env: (cfg.env ?? process.env) as Record<string, string>, stdout: "pipe", stderr: "pipe" });
+    r = Bun.spawnSync(argv, { env: (cfg.env ?? process.env) as Record<string, string>, stdout: "pipe", stderr: "pipe", timeout: limitMs, killSignal: "SIGKILL" });
   } catch (e) {
     throw new FetchError("index", `query ${name} cannot start: ${(e as Error).message.split("\n")[0]}`);
   }
+  if (r.exitedDueToTimeout) throw new FetchError("index", `query ${name} did not finish within ${Math.round(limitMs! / 1000)} seconds`);
   const first = (s: Uint8Array) => new TextDecoder().decode(s).split("\n").find((l) => l.trim()) ?? "";
   if (r.exitCode !== 0) throw new FetchError("index", `query ${name} failed: ${first(r.stderr) || `exit ${r.exitCode}`}`);
   return parseRows(name, new TextDecoder().decode(r.stdout));

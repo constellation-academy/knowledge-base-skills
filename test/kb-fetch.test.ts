@@ -2,7 +2,7 @@ import { describe, expect, test, beforeAll } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { escapeLiteral, splitShell, main, loadConfig, parseRows, runQuery } from "../plugins/knowledge-base/scripts/kb-fetch";
+import { cloneRoot, escapeLiteral, splitShell, main, loadConfig, parseRows, runQuery } from "../plugins/knowledge-base/scripts/kb-fetch";
 
 const FIX = join(import.meta.dir, "fixtures/kb-fetch");
 const BUN = process.execPath;
@@ -43,6 +43,11 @@ describe("shell forms", () => {
     expect(cfgOnly.queryDir).toBe("/import/queries");
     const h = loadConfig(env({ NEO4J_SHELL: "cypher-shell -a bolt://127.0.0.1:7687" }));
     expect(h.queryDir).toBe(join(root, "fx", "import", "queries"));
+  });
+  test("the clone root above a KB in a subfolder, with either separator", () => {
+    expect(cloneRoot("/home/a/.kb/m5/repo/kb", "kb", "/")).toBe("/home/a/.kb/m5/repo");
+    expect(cloneRoot("C:\\Users\\a\\.kb\\m5\\repo\\docs\\kb", "docs/kb", "\\")).toBe("C:\\Users\\a\\.kb\\m5\\repo");
+    expect(cloneRoot("/home/a/.kb/m5/repo/other", "kb", "/")).toBeNull();
   });
   test("cfg.docker: first word docker and second exec, whitespace-tolerant", () => {
     expect(loadConfig(env({ NEO4J_SHELL: "docker exec -i neo4j-fx cypher-shell" })).docker).toBe(true);

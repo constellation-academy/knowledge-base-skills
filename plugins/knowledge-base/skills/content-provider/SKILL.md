@@ -1,6 +1,9 @@
 ---
 name: content-provider
 description: Use when a skill needs named resources or documents from the project's knowledge base (KB), or ranked KB material (hits, excerpts, links) for a question without an answer. Provider: reads the KB's read-only clone and local Neo4j index, no judgment. Signature `fetch: kb <resource names or document paths>` or `explore: kb <question>`. Reached through knowledge-base:access-orchestrator or a KB's team read skill, or called directly by any caller that can satisfy it.
+allowed-tools:
+  - Bash(bun "${CLAUDE_PLUGIN_ROOT}/scripts/kb-update.ts")
+  - PowerShell(bun "${CLAUDE_PLUGIN_ROOT}/scripts/kb-update.ts")
 ---
 
 # Read the KB
@@ -18,9 +21,19 @@ Mechanics (locating the KB, names such as `<KB root>` and `<queries>`, running a
 
 ## 1. Update first
 
-Invoke `knowledge-base:update-operator` (Skill tool), once per request: any later fetch or explore in the same seat and request reuses the last report when it says `current` or `loaded`; after `unavailable` it runs update-operator again. Its report says `index: current`, `loaded` or `unavailable — <reason>`.
+Run this command unchanged, with a timeout of 600000 ms, before anything else:
 
-- It returned one of the "Locate the KB" stop messages (`This project has no knowledge base …`, `KB_PATH …`) instead of a report: return that message and stop.
+```
+bun "${CLAUDE_PLUGIN_ROOT}/scripts/kb-update.ts"
+```
+
+- It prints the four-line report (contract, section "Freshness"): continue with it.
+- It prints one other line: return that line and stop.
+- `bun` is not found: return `Bun is not installed. Run knowledge-base:setup-operator.` and stop.
+- It is denied or exits non-zero: follow "Denied or failed commands" in `runtime.md`.
+
+Run it once per request: any later fetch or explore in the same seat and request reuses the last report when it says `current` or `loaded`; after `unavailable` run it again. The report's `index` line decides:
+
 - `current` or `loaded`: the index is available.
 - `unavailable`: the index is unavailable. Start the output with one line, `Note: KB index unavailable (<reason>); read from the clone's files.`, and never fail the caller for it.
 
@@ -46,7 +59,7 @@ KB <kb> at <first 7 characters of commit>
 
 ## 3. explore
 
-Index unavailable: return `explore: <question>` and the line `needs the KB index (<reason>)`, with update-operator's reason, and stop. Exploration has no file fallback.
+Index unavailable: return `explore: <question>` and the line `needs the KB index (<reason>)`, with the report's reason, and stop. Exploration has no file fallback.
 
 Index available:
 
@@ -88,6 +101,7 @@ Type and status come from the links step, so only the top 5 hits carry them. Lea
 
 | Mistake | Instead |
 |---|---|
+| Fetching or fast-forwarding the clone with git commands of your own | Run the command of section 1; it also reloads the index |
 | Reading a working checkout or the project's own files | Only `<KB root>` in the read-only clone |
 | Taking a document's text from the index | Text comes from the clone's files; the index gives paths, order and links |
 | Answering the question or dropping hits as irrelevant | Return all hits in score order; `answer-engine` judges |
