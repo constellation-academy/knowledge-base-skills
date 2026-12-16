@@ -117,6 +117,12 @@ describe("one script updates the KB", () => {
     expect(loadCheck).not.toContain("--allowedTools");
   });
 
+  test("setup tells the developer to repair a clone that cannot fast-forward", () => {
+    expect(loadCheck).toContain("`cannot fast-forward`");
+    expect(loadCheck).toContain("repair the clone <clone> yourself");
+    expect(loadCheck).toContain("index.lock");
+  });
+
   test("setup and README name the accepted risks of the script", () => {
     for (const t of [rules, readme]) {
       expect(t).toMatch(/export.*without a prompt/);

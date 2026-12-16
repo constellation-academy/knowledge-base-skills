@@ -338,6 +338,7 @@ The new `env` and the MCP server reach only new sessions, so each check runs in 
      ```
    - After the session, `git -C "<clone>" rev-parse HEAD` is `<head>`.
    - Passes when the reply's `index:` line is `loaded` or `current`, its `commit:` line equals `<head>`, and its `docs:` line is a number of at least 1. Otherwise the reason is the reply's `index:` line, `the index holds no documents`, or `the index is at <reply commit>, the clone at <head>`.
+   - The reply's `index:` line contains `cannot fast-forward`: no further setup run fixes that. The action is `repair the clone <clone> yourself (undo local commits or changes; when the reason names index.lock and no git command runs there, remove that file), then run setup-operator again`.
 2. **Full-text index and test title.** With the MCP server registered (step 6):
 
    ```

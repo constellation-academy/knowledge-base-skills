@@ -136,6 +136,35 @@ describe("fast-forward", () => {
     expect(stdout).toContain(`commit: ${own}\n`);
   });
 
+  test("parallel updates all reach origin/main", async () => {
+    for (let round = 0; round < 5; round++) {
+      for (let i = 0; i < 200; i++) writeFileSync(join(seed, `f${i}.md`), `${round}\n`);
+      const sha = advance();
+      const runs = await Promise.all(Array.from({ length: 4 }, () => main(env())));
+      for (const r of runs) expect(r.stdout).toBe(`kb: fx\ncommit: ${sha}\n${NO_INDEX}\ndocs: -\n`);
+    }
+  });
+
+  test("a merge that hits its limit leaves no lock, and the next run succeeds", async () => {
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+    rmSync(clone, { recursive: true, force: true });
+    git(root, "clone", "-q", "--filter=blob:none", `file://${origin}`, clone);
+    const sha = advance();
+    git(clone, "fetch", "-q", "origin");
+    const slow = join(root, "slow");
+    writeFileSync(slow, "");
+    const pack = join(root, "upload-pack");
+    writeFileSync(pack, `#!/bin/sh\n[ -e "${slow}" ] && sleep 60\nexec "${GIT}" upload-pack "$@"\n`);
+    chmodSync(pack, 0o755);
+    git(clone, "config", "remote.origin.uploadpack", `'${pack}'`);
+    const r = await main(env(), { fetchMs: 500, mergeMs: 1000 });
+    expect(r.stdout).toContain("so its files may not match it: git merge did not finish within 1 seconds; run knowledge-base:setup-operator");
+    expect(existsSync(join(clone, ".git", "index.lock"))).toBe(false);
+    rmSync(slow);
+    expect((await main(env())).stdout).toContain(`commit: ${sha}\n${NO_INDEX}`);
+  });
+
   test("another branch and a detached HEAD are named, and nothing is fetched", async () => {
     const before = head();
     advance();
@@ -170,7 +199,8 @@ describe("exportArgv", () => {
 describe("index", () => {
   const CYPHER = join(import.meta.dir, "../plugins/knowledge-base/cypher");
   const EXPORT = `const a = process.argv, out = a[a.indexOf("--out") + 1], ref = a[a.indexOf("--ref") + 1], mode = process.env.EXPORT_MODE;
-if (mode === "hang") Bun.spawnSync(["sleep", "61.75"]);
+if (mode === "partial") await Bun.write(out, "{");
+if (mode === "hang" || mode === "partial") Bun.spawnSync(["sleep", "61.75"]);
 if (mode === "fail") { await Bun.write(out, "{"); console.error("boom"); process.exit(3); }
 if (mode !== "nofile") await Bun.write(out, JSON.stringify({ kb: "fx", sha: mode === "othersha" ? "f".repeat(40) : ref, docs: [{}, {}] }));
 `;
@@ -260,6 +290,29 @@ if (mode !== "nofile") await Bun.write(out, JSON.stringify({ kb: "fx", sha: mode
     expect(await main(index({ EXPORT_MODE: "hang" }), { exportMs: 500 })).toEqual(kept("the export did not finish within 8 minutes"));
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(Bun.spawnSync(["pgrep", "-f", "sleep 61.75"]).stdout.toString()).toBe("");
+  });
+  test("a stopped script ends its export and removes the file", async () => {
+    const script = join(import.meta.dir, "../plugins/knowledge-base/scripts/kb-update.ts");
+    const sleeping = () => Bun.spawnSync(["pgrep", "-f", "sleep 61.75"]).stdout.toString();
+    for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
+      const p = Bun.spawn([process.execPath, script], { env: index({ EXPORT_MODE: "partial" }) as Record<string, string>, stdout: "pipe", stderr: "pipe" });
+      for (let i = 0; i < 100 && !sleeping(); i++) await Bun.sleep(50);
+      expect(readdirSync(imp)).toHaveLength(2);
+      p.kill(signal);
+      expect(await p.exited).not.toBe(0);
+      expect(sleeping()).toBe("");
+      expect(readdirSync(imp)).toEqual(["queries"]);
+    }
+  });
+  test("a missing queries folder is created, readable for Neo4j", async () => {
+    rmSync(join(imp, "queries"), { recursive: true });
+    const old = process.umask(0o077);
+    try {
+      expect(await main(index())).toEqual(report("loaded", 2));
+    } finally {
+      process.umask(old);
+    }
+    expect(statSync(join(imp, "queries")).mode & 0o777).toBe(0o755);
   });
   test("a refused load keeps the index", async () =>
     expect(await main(index({ FAKE_FAIL_load: "refusing load: the export has no docs" }))).toEqual(kept("the load was refused: refusing load: the export has no docs")));
